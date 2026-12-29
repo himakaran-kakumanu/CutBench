@@ -64,6 +64,7 @@ progress{width:100%}
 <section><h2>Export a smaller video</h2>
 <div class="row">
 <select id="q"><option value="480,1200000">Small (480p)</option><option value="720,2500000" selected>Medium (720p)</option><option value="1080,5000000">High (1080p)</option></select>
+<button id="preview2">Preview before export</button>
 <button class="main" id="export">Export video</button>
 </div>
 <p>Export runs at playback speed, so a 10 minute result takes about 10 minutes. Keep this tab open and visible.</p>
@@ -251,7 +252,9 @@ async function run(record){
   say(stopped?'Stopped.':record?'Your video is ready to download.':'Preview finished.',stopped?0:1);
 }
 $('export').onclick=()=>run(true);
-$('preview').onclick=()=>run(true);
+$('preview').onclick=()=>run(false);
+$('preview2').onclick=()=>{if(!busy){$('app').scrollIntoView();run(false)}};
+</script>
 </script>
 </body>
 </html>
