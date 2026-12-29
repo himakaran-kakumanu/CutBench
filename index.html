@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CutBench: free video editor</title>
+<style>
+:root{--bg:#e9eef0;--card:#fff;--ink:#14272e;--line:#b9c7cc;--go:#0b6e75;--cut:#c2415b;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1c21;--card:#172a31;--ink:#e6eff1;--line:#35505a;--go:#4cc3c9;--cut:#ee7b92;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:860px;padding:20px;background:var(--bg);color:var(--ink);font:16px/1.5 "Trebuchet MS",system-ui,sans-serif}
+h1{margin:0;font-size:2.4rem}
+section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:16px;margin-top:16px}
+h2{margin:0 0 8px;font-size:1.1rem}
+button,input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+button{cursor:pointer;border-color:var(--go)}
+button.main{background:var(--go);color:var(--card)}
+button:disabled{opacity:.4}
+textarea{width:100%}
+video,canvas{width:100%;max-height:420px;background:#000}
+canvas{display:none;object-fit:contain}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
+.row input[type=number]{width:90px}
+#strip{display:flex;height:34px;gap:1px}
+#strip div{background:var(--go);cursor:pointer}
+#strip div.off{background:var(--cut)}
+#list{max-height:260px;overflow:auto}
+progress{width:100%}
+[hidden]{display:none}
+</style>
+</head>
+<body>
+<h1>CutBench</h1>
+<p>Free video editing in your browser. Your video is never uploaded to a server. Maximum size: 5 GB.</p>
+
+<section><h2>Choose a video</h2><input type="file" id="file" accept="video/*"></section>
+
+<div id="app" hidden>
+<section>
+<video id="v" controls playsinline></video>
+<canvas id="c"></canvas>
+<progress id="bar" max="1" value="0"></progress>
+<div id="status" role="status"></div>
+</section>
+
+<section><h2>Your instructions</h2>
+<textarea id="ask" rows="3" placeholder="Example: remove silence, keep under 2 minutes, speed 1.25x, cut first 5 seconds, vertical, brighter, title: My Trip"></textarea>
+<div class="row"><button class="main" id="auto">Analyse and auto edit</button><button id="stop" hidden>Stop</button></div>
+</section>
+
+<section><h2>Manual editing</h2>
+<div id="strip" aria-hidden="true"></div>
+<div class="row"><button id="split">Split at playhead</button><button id="reset">Reset cuts</button><button id="preview">Play edited version</button></div>
+<div id="list"></div>
+<div class="row">
+<label>Speed <input type="number" id="speed" value="1" min="0.5" max="3" step="0.25"></label>
+<label>Look <select id="look"><option value="none">Original</option><option value="grayscale(1)">Black and white</option><option value="brightness(1.2)">Brighter</option><option value="contrast(1.2) saturate(1.3)">Vivid</option><option value="sepia(.7)">Vintage</option></select></label>
+<label>Shape <select id="shape"><option value="0">Original</option><option value="0.5625">Vertical 9:16</option><option value="1">Square</option></select></label>
+<label><input type="checkbox" id="mute"> Mute</label>
+</div>
+<div class="row"><label>Title on first 3 seconds <input id="title"></label></div>
+</section>
+
+<section><h2>Export a smaller video</h2>
+<div class="row">
+<select id="q"><option value="480,1200000">Small (480p)</option><option value="720,2500000" selected>Medium (720p)</option><option value="1080,5000000">High (1080p)</option></select>
+<button class="main" id="export">Export video</button>
+</div>
+<p>Export runs at playback speed, so a 10 minute result takes about 10 minutes. Keep this tab open and visible.</p>
+<div id="out"></div>
+</section>
+</div>
+
+<script>
+const $=id=>document.getElementById(id), v=$('v'), c=$('c'), g=c.getContext('2d');
+let segs=[], busy=false, stopped=false, ac, analyser, monitor, dest, url, outUrl;
+const say=(t,p)=>{$('status').textContent=t; if(p!==undefined)$('bar').value=p};
+const fmt=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+
+$('file').onchange=e=>{
+  const f=e.target.files[0]; if(!f)return;
+  if(f.size>5*1024**3){alert('This file is over 5 GB. Choose a smaller one.');return}
+  URL.revokeObjectURL(url); url=URL.createObjectURL(f); v.src=url; $('out').textContent='';
+  $('app').hidden=false; say('Loading video…',0);
+};
+v.onloadedmetadata=()=>{
+  if(!isFinite(v.duration)){say('This file has no readable length. Convert it to MP4 first.');return}
+  reset(); say('Ready. Length '+fmt(v.duration));
+};
+v.onerror=()=>say('Your browser cannot play this format. Try an MP4 (H.264) file.');
+
+function reset(){segs=[{a:0,b:v.duration,on:true}];draw()}
+function draw(){
+  $('strip').innerHTML=''; $('list').innerHTML='';
+  segs.forEach(s=>{
+    const d=document.createElement('div'); d.style.flex=(s.b-s.a)+' 1 0'; d.className=s.on?'':'off';
+    d.onclick=()=>v.currentTime=s.a; $('strip').append(d);
+    const r=document.createElement('div'); r.className='row';
+    r.innerHTML=`<input type="checkbox" aria-label="Keep clip" ${s.on?'checked':''}> from <input type="number" step="0.1" value="${s.a.toFixed(1)}"> to <input type="number" step="0.1" value="${s.b.toFixed(1)}"> sec`;
+    const [k,a,b]=r.querySelectorAll('input');
+    k.onchange=()=>{s.on=k.checked;draw()};
+    a.onchange=()=>{s.a=Math.max(0,Math.min(+a.value,s.b-.1));draw()};
+    b.onchange=()=>{s.b=Math.min(v.duration,Math.max(+b.value,s.a+.1));draw()};
+    $('list').append(r);
+  });
+}
+$('split').onclick=()=>{
+  const t=v.currentTime,i=segs.findIndex(s=>t>s.a+.1&&t<s.b-.1); if(i<0)return;
+  const s=segs[i]; segs.splice(i,1,{a:s.a,b:t,on:s.on},{a:t,b:s.b,on:s.on}); draw();
+};
+$('reset').onclick=reset;
+
+function audio(){
+  if(!ac){
+    ac=new AudioContext(); const src=ac.createMediaElementSource(v);
+    analyser=ac.createAnalyser(); monitor=ac.createGain(); dest=ac.createMediaStreamDestination();
+    src.connect(analyser); src.connect(monitor); src.connect(dest); monitor.connect(ac.destination);
+  }
+  return ac.resume();
+}
+function lock(on){
+  busy=on; $('stop').hidden=!on;
+  ['auto','export','preview','split','reset','file'].forEach(i=>$(i).disabled=on);
+  v.controls=!on;
+}
+$('stop').onclick=()=>stopped=true;
+function seek(t){return new Promise(r=>{if(Math.abs(v.currentTime-t)<.01)return r(); v.onseeked=()=>{v.onseeked=null;r()}; v.currentTime=t})}
+
+function readAsk(){
+  const t=$('ask').value.toLowerCase(), num=re=>{const m=t.match(re);return m?m:null};
+  const secs=m=>m?+m[1]*(/^m/.test(m[2])?60:1):0;
+  const o={
+    max:secs(num(/(?:under|max|shorter than|within|keep it to)\s*(\d+(?:\.\d+)?)\s*(min|sec|m|s)/)),
+    first:secs(num(/(?:cut|remove|trim|skip)\s+(?:the\s+)?first\s+(\d+)\s*(min|sec|m|s)/)),
+    last:secs(num(/(?:cut|remove|trim|skip)\s+(?:the\s+)?last\s+(\d+)\s*(min|sec|m|s)/)),
+    keepQuiet:/keep (the )?(silence|quiet|pauses)|don'?t remove (silence|pauses)|music|scenery/.test(t)
+  };
+  const sp=num(/(\d(?:\.\d+)?)\s*x\b/); if(sp)$('speed').value=Math.min(3,Math.max(.5,+sp[1]));
+  if(/black and white|b&w|grayscale/.test(t))$('look').value='grayscale(1)';
+  else if(/bright/.test(t))$('look').value='brightness(1.2)';
+  else if(/vivid|colou?rful/.test(t))$('look').value='contrast(1.2) saturate(1.3)';
+  else if(/vintage|sepia/.test(t))$('look').value='sepia(.7)';
+  if(/vertical|reels?|shorts|tiktok/.test(t))$('shape').value='0.5625';
+  if(/square/.test(t))$('shape').value='1';
+  if(/\bmute|no (sound|audio)/.test(t))$('mute').checked=true;
+  const q=num(/(480|720|1080)p/); if(q)$('q').selectedIndex={480:0,720:1,1080:2}[q[1]];
+  const ti=$('ask').value.match(/title\s*:\s*([^,\n]+)/i); if(ti)$('title').value=ti[1].trim();
+  return o;
+}
+
+$('auto').onclick=async()=>{
+  const o=readAsk(); await audio(); lock(true); stopped=false;
+  const small=document.createElement('canvas'); small.width=64; small.height=36;
+  const x=small.getContext('2d',{willReadFrequently:true}), buf=new Float32Array(analyser.fftSize=2048);
+  const data=[]; let prev;
+  monitor.gain.value=0; await seek(0); v.playbackRate=4; await v.play();
+  while(!v.ended&&!stopped){
+    await wait(125);
+    analyser.getFloatTimeDomainData(buf);
+    const vol=Math.sqrt(buf.reduce((s,n)=>s+n*n,0)/buf.length);
+    x.drawImage(v,0,0,64,36); const p=x.getImageData(0,0,64,36).data;
+    let light=0,move=0;
+    for(let i=0;i<p.length;i+=4){const y=(p[i]+p[i+1]+p[i+2])/3;light+=y;if(prev)move+=Math.abs(y-prev[i/4])}
+    const now=new Float32Array(2304); for(let i=0;i<2304;i++)now[i]=(p[i*4]+p[i*4+1]+p[i*4+2])/3; prev=now;
+    data.push({t:v.currentTime,vol,light:light/2304,move:move/2304});
+    say('Analysing sound and picture… '+fmt(v.currentTime),v.currentTime/v.duration);
+  }
+  v.pause(); v.playbackRate=1; monitor.gain.value=1; lock(false);
+  if(stopped){say('Analysis stopped.',0);return}
+  const loud=data.map(d=>d.vol).sort((a,b)=>a-b)[Math.floor(data.length*.9)]||0;
+  const th=loud*.12, hasSound=loud>.005;
+  let t=0; segs=[];
+  data.forEach(d=>{
+    const dull=d.light<12||(!o.keepQuiet&&(hasSound?d.vol<th:d.move<1));
+    const score=(hasSound?d.vol/loud:0)+d.move/30;
+    const last=segs[segs.length-1];
+    if(last&&last.on===!dull){last.sum+=score;last.n++;last.b=d.t}
+    else segs.push({a:t,b:d.t,on:!dull,sum:score,n:1});
+    t=d.t;
+  });
+  if(!segs.length){reset();say('Video too short to analyse.');return}
+  segs[segs.length-1].b=v.duration;
+  segs.forEach(s=>{if(!s.on&&s.b-s.a<1.5)s.on=true});
+  const trim=(from,to)=>{segs=segs.flatMap(s=>{
+    if(s.b<=from||s.a>=to)return [s];
+    const out=[]; if(s.a<from)out.push({...s,b:from});
+    out.push({...s,a:Math.max(s.a,from),b:Math.min(s.b,to),on:false});
+    if(s.b>to)out.push({...s,a:to}); return out})};
+  if(o.first)trim(0,o.first); if(o.last)trim(v.duration-o.last,v.duration);
+  if(o.max){
+    let left=o.max*+$('speed').value;
+    segs.filter(s=>s.on).sort((a,b)=>b.sum/b.n-a.sum/a.n).forEach(s=>{
+      if(left<=.5){s.on=false;return}
+      const len=s.b-s.a; if(len>left)s.b2=s.a+left; left-=len;
+    });
+    segs=segs.flatMap(s=>s.b2?[{a:s.a,b:s.b2,on:true},{a:s.b2,b:s.b,on:false}]:[s]);
+  }
+  draw(); await seek(0);
+  const kept=segs.filter(s=>s.on).reduce((n,s)=>n+s.b-s.a,0)/+$('speed').value;
+  say(`Auto edit done: ${fmt(v.duration)} became ${fmt(kept)}. Check the clips below, then export.`,1);
+};
+
+function frame(h){
+  const ratio=+$('shape').value||v.videoWidth/v.videoHeight;
+  const H=Math.min(h,v.videoHeight), W=Math.round(H*ratio/2)*2;
+  if(c.width!==W||c.height!==H){c.width=W;c.height=H}
+  const k=Math.max(W/v.videoWidth,H/v.videoHeight), w=v.videoWidth*k, hh=v.videoHeight*k;
+  g.filter=$('look').value; g.drawImage(v,(W-w)/2,(H-hh)/2,w,hh); g.filter='none';
+}
+
+async function run(record){
+  const list=segs.filter(s=>s.on); if(!list.length){say('Keep at least one clip first.');return}
+  await audio(); lock(true); stopped=false;
+  const [h,bits]=$('q').value.split(',').map(Number), chunks=[];
+  let rec, done=0, elapsed=0;
+  const total=list.reduce((n,s)=>n+s.b-s.a,0);
+  v.style.display='none'; c.style.display='block';
+  monitor.gain.value=record||$('mute').checked?0:1;
+  await seek(list[0].a); v.playbackRate=+$('speed').value; frame(h);
+  if(record){
+    const stream=c.captureStream(30);
+    if(!$('mute').checked)stream.addTrack(dest.stream.getAudioTracks()[0]);
+    const type=['video/mp4;codecs=avc1,mp4a.40.2','video/webm;codecs=vp9,opus','video/webm'].find(m=>MediaRecorder.isTypeSupported(m));
+    rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:bits,audioBitsPerSecond:128000});
+    rec.ondataavailable=e=>chunks.push(e.data); rec.start(1000); rec.pause();
+  }
+  for(const s of list){
+    if(stopped)break;
+    await seek(s.a); await v.play(); rec?.resume();
+    let last=performance.now();
+    while(v.currentTime<s.b&&!v.ended&&!stopped){
+      await new Promise(requestAnimationFrame);
+      const now=performance.now(); elapsed+=(now-last)/1000; last=now;
+      frame(h);
+      const title=$('title').value;
+      if(title&&elapsed<3){g.font=`bold ${c.height/14}px sans-serif`;g.textAlign='center';g.lineWidth=6;g.strokeStyle='#000';g.fillStyle='#fff';g.strokeText(title,c.width/2,c.height*.85,c.width*.9);g.fillText(title,c.width/2,c.height*.85,c.width*.9)}
+      say((record?'Exporting… ':'Previewing… ')+fmt(v.currentTime),(done+v.currentTime-s.a)/total);
+    }
+    rec?.pause(); v.pause(); done+=s.b-s.a;
+  }
+  if(rec){
+    await new Promise(r=>{rec.onstop=r;rec.stop()});
+    if(!stopped){
+      const blob=new Blob(chunks,{type:rec.mimeType}), ext=rec.mimeType.includes('mp4')?'mp4':'webm';
+      URL.revokeObjectURL(outUrl); outUrl=URL.createObjectURL(blob);
+      $('out').innerHTML=`<a href="${outUrl}" download="edited.${ext}">Download edited.${ext} (${(blob.size/1048576).toFixed(1)} MB)</a>`;
+    }
+  }
+  v.playbackRate=1; monitor.gain.value=1; v.style.display=''; c.style.display='none'; lock(false);
+  say(stopped?'Stopped.':record?'Your video is ready to download.':'Preview finished.',stopped?0:1);
+}
+$('export').onclick=()=>run(true);
+$('preview').onclick=()=>run(false);
+</script>
+</body>
+</html>
