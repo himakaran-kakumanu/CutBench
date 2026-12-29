@@ -251,7 +251,7 @@ async function run(record){
   say(stopped?'Stopped.':record?'Your video is ready to download.':'Preview finished.',stopped?0:1);
 }
 $('export').onclick=()=>run(true);
-$('preview').onclick=()=>run(false);
+$('preview').onclick=()=>run(true);
 </script>
 </body>
 </html>
